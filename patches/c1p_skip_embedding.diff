@@ -1,0 +1,229 @@
+Binary files a/examples/qualcomm/oss_scripts/llama/__pycache__/llama.cpython-310.pyc and b/examples/qualcomm/oss_scripts/llama/__pycache__/llama.cpython-310.pyc differ
+Binary files a/examples/qualcomm/oss_scripts/llama/dataset/__pycache__/config.cpython-310.pyc and b/examples/qualcomm/oss_scripts/llama/dataset/__pycache__/config.cpython-310.pyc differ
+diff -ruN a/examples/qualcomm/oss_scripts/llama/dataset/config.py b/examples/qualcomm/oss_scripts/llama/dataset/config.py
+--- a/examples/qualcomm/oss_scripts/llama/dataset/config.py
++++ b/examples/qualcomm/oss_scripts/llama/dataset/config.py
+@@ -44,6 +44,7 @@
+             token_dtype=(
+                 torch.int64
+                 if getattr(args, "embedding_quantize", None)
++                or getattr(args, "skip_embedding_delegate", False)
+                 else torch.int32
+             ),
+             batch_size=getattr(args, "batch_size", 1),
+Binary files a/examples/qualcomm/oss_scripts/llama/evaluator/__pycache__/device_evaluator.cpython-310.pyc and b/examples/qualcomm/oss_scripts/llama/evaluator/__pycache__/device_evaluator.cpython-310.pyc differ
+diff -ruN a/examples/qualcomm/oss_scripts/llama/evaluator/device_evaluator.py b/examples/qualcomm/oss_scripts/llama/evaluator/device_evaluator.py
+--- a/examples/qualcomm/oss_scripts/llama/evaluator/device_evaluator.py
++++ b/examples/qualcomm/oss_scripts/llama/evaluator/device_evaluator.py
+@@ -450,7 +450,7 @@
+                 audio_token_id=audio_token_id,
+                 image_token_id=image_token_id,
+                 max_context_len=self.max_seq_length,
+-                use_i64_token=args.embedding_quantize is not None,
++                use_i64_token=(args.embedding_quantize is not None or getattr(args, "skip_embedding_delegate", False)),
+             ),
+             encoder=EncoderInference() if encoder is not None else None,
+         )
+diff -ruN a/examples/qualcomm/oss_scripts/llama/llama.py b/examples/qualcomm/oss_scripts/llama/llama.py
+--- a/examples/qualcomm/oss_scripts/llama/llama.py
++++ b/examples/qualcomm/oss_scripts/llama/llama.py
+@@ -506,6 +506,22 @@
+     )
+ 
+     parser.add_argument(
++        "--skip_embedding_delegate",
++        action="store_true",
++        default=False,
++        help="[thesis C1'/S1] Keep the token embedding on CPU in floating point: "
++        "it is neither quantized nor delegated to QNN. Do not combine with --embedding-quantize.",
++    )
++
++    parser.add_argument(
++        "--skip_lm_head_delegate",
++        action="store_true",
++        default=False,
++        help="[thesis S2] Also leave the lm_head (output.conv) unquantized so that it falls back to CPU. "
++        "Use together with --skip_embedding_delegate.",
++    )
++
++    parser.add_argument(
+         "--ngram",
+         help="Represents the size of the n-grams used in the lookahead process.",
+         default=5,
+@@ -763,6 +779,12 @@
+                 "Pass --calib_tasks to match the previous --tasks behavior."
+             )
+         raise RuntimeError("Please provide --eval_tasks to eval perplexity")
++    if args.skip_embedding_delegate and args.embedding_quantize:
++        raise RuntimeError(
++            "--skip_embedding_delegate and --embedding-quantize are exclusive"
++        )
++    if args.skip_lm_head_delegate and not args.skip_embedding_delegate:
++        raise RuntimeError("--skip_lm_head_delegate needs --skip_embedding_delegate")
+     if args.decoder_model == "gemma4-e2b" and not args.embedding_quantize:
+         raise RuntimeError(
+             "gemma4-e2b requires --embedding-quantize: "
+Binary files a/examples/qualcomm/oss_scripts/llama/wrappers/__pycache__/llm_wrappers.cpython-310.pyc and b/examples/qualcomm/oss_scripts/llama/wrappers/__pycache__/llm_wrappers.cpython-310.pyc differ
+diff -ruN a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+--- a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
++++ b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+@@ -156,6 +156,90 @@
+     )
+ 
+ 
++
++# ---- thesis C1'/S1/S2 (2026-11-24): keep chosen ops on CPU in floating point ----
++# C1'/S1: the token embedding (aten.embedding) is a gather that reads one row
++# per token, so it is kept out of the QNN context (DMA-BUF) and left in fp so
++# the CPU reads only the rows it needs from the mmap'd .pte.
++# S2: additionally the lm_head (output.conv), to test the "dense access" case.
++_THESIS_LM_HEAD_WEIGHT = re.compile(r"(^|\.)output(\.conv)?\.weight$")
++
++
++def _thesis_is_embedding(node: torch.fx.Node) -> bool:
++    return node.op == "call_function" and node.target == torch.ops.aten.embedding.default
++
++
++def _thesis_is_lm_head(node: torch.fx.Node) -> bool:
++    if node.op != "call_function" or node.target not in (
++        torch.ops.aten.conv2d.default,
++        torch.ops.aten.convolution.default,
++        torch.ops.aten.linear.default,
++    ):
++        return False
++    weight = node.args[1] if len(node.args) > 1 else None
++    return (
++        isinstance(weight, torch.fx.Node)
++        and weight.op == "get_attr"
++        and _THESIS_LM_HEAD_WEIGHT.search(str(weight.target)) is not None
++    )
++
++
++def _thesis_unannotate(gm: torch.fx.GraphModule, predicate, tag: str, expect_one: bool):
++    names = []
++    for node in gm.graph.nodes:
++        if predicate(node):
++            node.meta.pop("quantization_annotation", None)
++            names.append(node.name)
++    logging.info(f"[thesis {tag}] left unannotated (fp, CPU): {names}")
++    if not names or (expect_one and len(names) != 1):
++        raise RuntimeError(f"[thesis {tag}] expected {'exactly one' if expect_one else 'at least one'} node, got {names}")
++
++
++def _thesis_unannotate_embedding(gm: torch.fx.GraphModule) -> None:
++    _thesis_unannotate(gm, _thesis_is_embedding, "C1'", expect_one=False)
++
++
++def _thesis_unannotate_lm_head(gm: torch.fx.GraphModule) -> None:
++    _thesis_unannotate(gm, _thesis_is_lm_head, "S2", expect_one=True)
++
++
++def _thesis_register_cpu_fp_hooks(recipe, control_args) -> None:
++    hooks = []
++    if getattr(control_args, "skip_embedding_delegate", False):
++        hooks.append(_thesis_unannotate_embedding)
++    if getattr(control_args, "skip_lm_head_delegate", False):
++        hooks.append(_thesis_unannotate_lm_head)
++    for hook in hooks:
++        if hook not in recipe.custom_quant_annotations:
++            recipe.custom_quant_annotations = list(recipe.custom_quant_annotations) + [hook]
++
++
++def _thesis_skip_node_op_set(control_args) -> set:
++    ops = {"llama.fallback.default"}
++    if getattr(control_args, "skip_embedding_delegate", False):
++        ops.add("aten.embedding.default")
++    return ops
++
++
++def _thesis_log_cpu_nodes(edge_prog_mgr, graph_names, control_args) -> None:
++    """Print every call_function node left outside the QNN delegate."""
++    if not (
++        getattr(control_args, "skip_embedding_delegate", False)
++        or getattr(control_args, "skip_lm_head_delegate", False)
++    ):
++        return
++    for graph_name in graph_names:
++        gm = edge_prog_mgr.exported_program(graph_name).graph_module
++        cpu_nodes = [
++            f"{n.name}:{getattr(n.target, '__name__', n.target)}"
++            for n in gm.graph.nodes
++            if n.op == "call_function"
++            and "executorch_call_delegate" not in str(n.target)
++            and "getitem" not in str(n.target)
++        ]
++        logging.info(f"[thesis] {graph_name} CPU nodes ({len(cpu_nodes)}): {cpu_nodes}")
++# ---- end thesis ----
++
+ class TextDecoder(Component):
+ 
+     def __init__(
+@@ -261,7 +345,7 @@
+                 image_token_id=self.meta.get("image_token_id", None),
+                 max_context_len=self.meta["get_max_context_len"],
+                 max_batch_size=self.meta["get_max_batch_size"],
+-                use_i64_token=self.control_args.embedding_quantize is not None,
++                use_i64_token=(self.control_args.embedding_quantize is not None or getattr(self.control_args, "skip_embedding_delegate", False)),
+             )
+             if self.decoder is not None
+             else None
+@@ -390,8 +474,10 @@
+             dtype_override = DType[self.control_args.dtype_override]
+             decoder = decoder.to(dtype_override.to_torch_dtype())
+ 
+-        # check embedding fallback
+-        if self.control_args.embedding_quantize:
++        # check embedding fallback (thesis C1': also when the fp embedding stays on CPU)
++        if self.control_args.embedding_quantize or getattr(
++            self.control_args, "skip_embedding_delegate", False
++        ):
+             self.passes_job[I64toI32][QCOM_PASS_ARGS_KWARGS_DEFAULTS_KEY][
+                 "skip_node"
+             ] = {"tokens"}
+@@ -408,7 +494,7 @@
+     def _get_model_instance(self) -> LlamaModel:
+         if self.mode == Mode.PREFILL and self.control_args.model_mode == "kv":
+             return None
+-        use_i64_token = self.control_args.embedding_quantize is not None
++        use_i64_token = (self.control_args.embedding_quantize is not None or getattr(self.control_args, "skip_embedding_delegate", False))
+ 
+         # get embedding model
+         tok_embedding = None
+@@ -714,6 +800,8 @@
+         data = request.method_data[TEXT_DECODER]
+ 
+         quantizer = make_quantizer(backend=data.backend, soc_model=data.soc_model)
++        # thesis C1'/S2: leave chosen nodes unannotated (fp) so they stay on CPU
++        _thesis_register_cpu_fp_hooks(self.quant_recipe.recipe, self.control_args)
+         quantizer.set_recipe(self.quant_recipe.recipe)
+         tok_embedding_quantizer = make_quantizer(
+             quant_dtype=QuantDtype.use_16a8w,
+@@ -752,7 +840,7 @@
+                     tokenizer=data.tokenizer,
+                     max_seq_length=self.meta["get_max_context_len"],
+                     tasks=self.control_args.eval_tasks,
+-                    use_i64_token=self.control_args.embedding_quantize is not None,
++                    use_i64_token=(self.control_args.embedding_quantize is not None or getattr(self.control_args, "skip_embedding_delegate", False)),
+                     num_fewshot=self.control_args.eval_num_fewshot,
+                     limit=self.control_args.eval_limit,
+                     max_batch_size=self.meta["get_max_batch_size"],
+@@ -850,7 +938,7 @@
+                     tokenizer=data.tokenizer,
+                     max_seq_length=self.meta["get_max_context_len"],
+                     tasks=self.control_args.eval_tasks,
+-                    use_i64_token=self.control_args.embedding_quantize is not None,
++                    use_i64_token=(self.control_args.embedding_quantize is not None or getattr(self.control_args, "skip_embedding_delegate", False)),
+                     num_fewshot=self.control_args.eval_num_fewshot,
+                     limit=self.control_args.eval_limit,
+                     max_batch_size=self.meta["get_max_batch_size"],
+@@ -1211,8 +1299,9 @@
+             constant_methods={**self.decode.meta},
+             dep_table=dict(zip(graph_names, [model.dep_table for model in models])),
+             passes_job=dict(zip(graph_names, [model.passes_job for model in models])),
+-            skip_node_op_set={"llama.fallback.default"},
++            skip_node_op_set=_thesis_skip_node_op_set(self.control_args),
+         )
++        _thesis_log_cpu_nodes(edge_prog_mgr, graph_names, self.control_args)
+ 
+         if self.config.num_sharding > 1:
+             for graph_name in graph_names:

@@ -1,0 +1,31 @@
+--- executorch/examples/qualcomm/oss_scripts/llama/static_llm_quant_recipe.py.orig	2026-11-10 10:57:54.698445268 +0900
++++ executorch/examples/qualcomm/oss_scripts/llama/static_llm_quant_recipe.py	2026-11-10 11:04:19.532409051 +0900
+@@ -69,10 +69,12 @@
+                 {
+                     torch.ops.aten.conv2d.default,
+                 },
+-                QuantDtype.use_16a4w,
++                QuantDtype.use_16a4w_block,
+                 False,
+                 act_observer=MinMaxObserver,
+-                granularity=QuantGranularity.PER_CHANNEL,
++                granularity=QuantGranularity.PER_BLOCK,
++                extra_kwargs={"block_size":(1, 32, 1, 1)},
++                note="[LPBQ forced on v68 test]",
+             )
+             .add_regex(
+                 {r"output\.conv"},
+@@ -80,6 +82,13 @@
+                 False,
+                 act_observer=MinMaxObserver,
+                 granularity=QuantGranularity.PER_CHANNEL,
++            )
++            .add_regex(                                     # 새로 추가
++                {r"feed_forward\..*w2_conv"},
++                QuantDtype.use_16a4w,
++                False,
++                act_observer=MinMaxObserver,
++                granularity=QuantGranularity.PER_CHANNEL,
+             )
+         )
+         self.recipe.custom_quant_annotations.append(annotate_kv_8bit)

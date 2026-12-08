@@ -1,0 +1,354 @@
+diff -ruN a/examples/models/llama/main.cpp b/examples/models/llama/main.cpp
+--- a/examples/models/llama/main.cpp
++++ b/examples/models/llama/main.cpp
+@@ -72,6 +72,23 @@
+ 
+ DEFINE_bool(warmup, false, "Whether to run a warmup run.");
+ 
++// K1A (thesis, 2026-12-01): request-time admission for lazily committed
++// planned memory. Off unless --k1a_kv_bytes_per_token > 0.
++DEFINE_int64(
++    k1a_kv_bytes_per_token,
++    0,
++    "[K1A] KV cache bytes per token (all layers, K and V). 0 disables admission.");
++DEFINE_int64(
++    k1a_workspace_bytes,
++    -1,
++    "[K1A] Workspace part of the planned buffers. -1: planned total - kv_bytes_per_token * max_context_len.");
++DEFINE_int32(k1a_margin_mib, 64, "[K1A] Safety margin in MiB.");
++DEFINE_string(k1a_policy, "reject", "[K1A] reject | cap");
++DEFINE_string(
++    k1a_cg_reclaim,
++    "inactive",
++    "[K1A] cgroup pages counted as available: none | inactive (inactive_file) | file");
++
+ DEFINE_bool(
+     ignore_eos,
+     false,
+@@ -217,8 +234,24 @@
+     config.seq_len = seq_len;
+   }
+ 
++  if (FLAGS_k1a_kv_bytes_per_token > 0) {
++    executorch::extension::llm::TextLLMRunner::K1AConfig k1a;
++    k1a.kv_bytes_per_token = FLAGS_k1a_kv_bytes_per_token;
++    k1a.workspace_bytes = FLAGS_k1a_workspace_bytes;
++    k1a.margin_bytes = static_cast<int64_t>(FLAGS_k1a_margin_mib) << 20;
++    k1a.cap = FLAGS_k1a_policy == "cap";
++    k1a.cg_reclaim = FLAGS_k1a_cg_reclaim == "none"
++        ? 0
++        : (FLAGS_k1a_cg_reclaim == "file" ? 2 : 1);
++    runner->set_k1a_config(k1a);
++  }
++
+   auto error = runner->generate(prompt, config);
+   if (error != executorch::runtime::Error::Ok) {
++    if (runner->k1a_rejected()) {
++      ET_LOG(Error, "[K1A] request rejected before prefill");
++      return 3;
++    }
+     ET_LOG(Error, "Failed to run llama runner");
+     return 1;
+   }
+diff -ruN a/extension/llm/runner/text_llm_runner.cpp b/extension/llm/runner/text_llm_runner.cpp
+--- a/extension/llm/runner/text_llm_runner.cpp
++++ b/extension/llm/runner/text_llm_runner.cpp
+@@ -20,12 +20,228 @@
+ #include <pytorch/tokenizers/sentencepiece.h>
+ #include <pytorch/tokenizers/tiktoken.h>
+ 
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <fstream>
++#include <sstream>
++
+ namespace executorch::extension::llm {
+ 
++
+ using ::executorch::extension::Module;
+ using ::executorch::runtime::Error;
+ using ::executorch::runtime::Result;
+ 
++// ---- K1A helpers (thesis, 2026-12-01) ----
++namespace {
++// "MemAvailable:   123 kB" -> bytes, -1 on failure
++int64_t k1a_mem_available_bytes() {
++  std::ifstream f("/proc/meminfo");
++  std::string key, unit;
++  int64_t value = 0;
++  while (f >> key >> value >> unit) {
++    if (key == "MemAvailable:") {
++      return value * 1024;
++    }
++  }
++  return -1;
++}
++
++// first token of a one-line file as integer; -1 if missing or "max"
++int64_t k1a_read_int(const std::string& path) {
++  std::ifstream f(path);
++  std::string s;
++  if (!(f >> s) || s == "max") {
++    return -1;
++  }
++  try {
++    return std::stoll(s);
++  } catch (...) {
++    return -1;
++  }
++}
++
++int64_t k1a_stat_value(const std::string& path, const std::string& want) {
++  std::ifstream f(path);
++  std::string key;
++  int64_t value = 0;
++  while (f >> key >> value) {
++    if (key == want) {
++      return value;
++    }
++  }
++  return 0;
++}
++
++struct K1ACgroup {
++  int64_t avail = -1; // tightest (max - current + reclaimable) on the path
++  int64_t max = -1;
++  int64_t current = -1;
++  int64_t reclaim = 0;
++  std::string dir;
++};
++
++// cgroup v2: walk from this process's cgroup up to the root and take the
++// tightest limit that is set.
++K1ACgroup k1a_cgroup(int reclaim_mode) {
++  K1ACgroup out;
++  std::ifstream f("/proc/self/cgroup");
++  std::string line, rel;
++  while (std::getline(f, line)) {
++    if (line.rfind("0::", 0) == 0) {
++      rel = line.substr(3);
++    }
++  }
++  if (rel.empty()) {
++    return out;
++  }
++  std::string dir = "/sys/fs/cgroup" + (rel == "/" ? std::string() : rel);
++  while (true) {
++    const int64_t mx = k1a_read_int(dir + "/memory.max");
++    if (mx >= 0) {
++      const int64_t cur = k1a_read_int(dir + "/memory.current");
++      int64_t rec = 0;
++      if (reclaim_mode == 1) {
++        rec = k1a_stat_value(dir + "/memory.stat", "inactive_file");
++      } else if (reclaim_mode == 2) {
++        rec = k1a_stat_value(dir + "/memory.stat", "file");
++      }
++      if (cur >= 0) {
++        const int64_t a = mx - cur + rec;
++        if (out.avail < 0 || a < out.avail) {
++          out = {a, mx, cur, rec, dir};
++        }
++      }
++    }
++    if (dir == "/sys/fs/cgroup") {
++      break;
++    }
++    const auto slash = dir.find_last_of('/');
++    if (slash == std::string::npos || slash < std::string("/sys/fs/cgroup").size()) {
++      break;
++    }
++    dir = dir.substr(0, slash);
++  }
++  return out;
++}
++
++double k1a_mib(int64_t b) {
++  return static_cast<double>(b) / (1024.0 * 1024.0);
++}
++} // namespace
++
++Error TextLLMRunner::k1a_admit(
++    int num_prompt_tokens,
++    const GenerationConfig& config,
++    int64_t max_seq_len,
++    int64_t max_context_len) {
++  const auto t0 = std::chrono::steady_clock::now();
++  k1a_rejected_ = false;
++  k1a_cap_new_tokens_ = -1;
++
++  // planned buffer total (largest over methods), computed once
++  if (k1a_planned_total_ < 0) {
++    int64_t best = 0;
++    auto names = module_->method_names();
++    if (names.ok()) {
++      for (const auto& name : names.get()) {
++        auto meta = module_->method_meta(name);
++        if (!meta.ok()) {
++          continue;
++        }
++        int64_t total = 0;
++        for (size_t i = 0; i < meta->num_memory_planned_buffers(); ++i) {
++          auto sz = meta->memory_planned_buffer_size(i);
++          if (sz.ok()) {
++            total += sz.get();
++          }
++        }
++        best = std::max(best, total);
++      }
++    }
++    k1a_planned_total_ = best;
++  }
++
++  const int64_t kv_tok = k1a_.kv_bytes_per_token;
++  const int64_t W = k1a_.workspace_bytes >= 0
++      ? k1a_.workspace_bytes
++      : std::max<int64_t>(0, k1a_planned_total_ - kv_tok * max_context_len);
++  const int64_t L = num_prompt_tokens;
++  const int64_t effective_pos =
++      (max_seq_len < max_context_len) ? 0 : pos_ + L;
++  const int64_t new_tokens =
++      config.resolve_max_new_tokens(max_context_len, effective_pos);
++  const int64_t P = std::min<int64_t>(L + new_tokens, max_context_len);
++  const int64_t w_part = (max_seq_len > 0)
++      ? W * std::min<int64_t>(L, max_seq_len) / max_seq_len
++      : W;
++  const int64_t need = w_part + kv_tok * P;
++
++  const int64_t mem_avail = k1a_mem_available_bytes();
++  const K1ACgroup cg = k1a_cgroup(k1a_.cg_reclaim);
++  int64_t avail = mem_avail;
++  if (cg.avail >= 0 && (avail < 0 || cg.avail < avail)) {
++    avail = cg.avail;
++  }
++
++  const char* decision = "accept";
++  int64_t new_max = new_tokens;
++  Error result = Error::Ok;
++  if (avail >= 0 && need + k1a_.margin_bytes > avail) {
++    if (k1a_.cap && kv_tok > 0) {
++      const int64_t fit_p = (avail - k1a_.margin_bytes - w_part) / kv_tok;
++      if (fit_p > L) {
++        decision = "cap";
++        new_max = fit_p - L;
++        k1a_cap_new_tokens_ = static_cast<int32_t>(new_max);
++      } else {
++        decision = "reject";
++      }
++    } else {
++      decision = "reject";
++    }
++    if (std::string(decision) == "reject") {
++      k1a_rejected_ = true;
++      new_max = 0;
++      result = Error::MemoryAllocationFailed;
++    }
++  }
++  const auto check_us = std::chrono::duration_cast<std::chrono::microseconds>(
++                            std::chrono::steady_clock::now() - t0)
++                            .count();
++  std::fprintf(
++      stderr,
++      "[K1A] L=%lld P=%lld need_mib=%.1f avail_mib=%.1f decision=%s new_max=%lld check_us=%lld"
++      " | W_mib=%.1f w_part_mib=%.1f kv_bytes_per_token=%lld margin_mib=%.1f planned_mib=%.1f"
++      " Lmax=%lld Ctx=%lld mem_available_mib=%.1f cg_avail_mib=%.1f cg_max_mib=%.1f"
++      " cg_current_mib=%.1f cg_reclaim_mib=%.1f cg_reclaim_mode=%d cg_dir=%s policy=%s\n",
++      static_cast<long long>(L),
++      static_cast<long long>(P),
++      k1a_mib(need),
++      k1a_mib(avail),
++      decision,
++      static_cast<long long>(new_max),
++      static_cast<long long>(check_us),
++      k1a_mib(W),
++      k1a_mib(w_part),
++      static_cast<long long>(kv_tok),
++      k1a_mib(k1a_.margin_bytes),
++      k1a_mib(k1a_planned_total_),
++      static_cast<long long>(max_seq_len),
++      static_cast<long long>(max_context_len),
++      k1a_mib(mem_avail),
++      k1a_mib(cg.avail),
++      k1a_mib(cg.max),
++      k1a_mib(cg.current),
++      k1a_mib(cg.reclaim),
++      k1a_.cg_reclaim,
++      cg.dir.empty() ? "-" : cg.dir.c_str(),
++      k1a_.cap ? "cap" : "reject");
++  std::fflush(stderr);
++  return result;
++}
++
+ TextLLMRunner::TextLLMRunner(
+     std::unordered_map<std::string, int64_t> metadata,
+     std::unique_ptr<::tokenizers::Tokenizer> tokenizer,
+@@ -170,6 +386,12 @@
+           max_context_len);
+     }
+ 
++    // K1A: decide before prefill touches any planned memory
++    if (k1a_.kv_bytes_per_token > 0 && !config.warming) {
++      ET_CHECK_OK_OR_RETURN_ERROR(k1a_admit(
++          num_prompt_tokens, config, max_seq_len, max_context_len));
++    }
++
+     // print prompts
+     if (config.echo) {
+       wrapped_callback(prompt);
+@@ -198,6 +420,10 @@
+   int max_new_tokens =
+       config.resolve_max_new_tokens(max_context_len, effective_pos);
+ 
++  if (k1a_cap_new_tokens_ > 0) {
++    max_new_tokens = std::min(max_new_tokens, k1a_cap_new_tokens_);
++    k1a_cap_new_tokens_ = -1;
++  }
+   ET_LOG(
+       Info,
+       "Max new tokens resolved: %d, given pos_ %" PRId64
+diff -ruN a/extension/llm/runner/text_llm_runner.h b/extension/llm/runner/text_llm_runner.h
+--- a/extension/llm/runner/text_llm_runner.h
++++ b/extension/llm/runner/text_llm_runner.h
+@@ -163,7 +163,42 @@
+    */
+   void stop() override;
+ 
++  // ---- K1A (thesis, 2026-12-01): request-time admission ----
++  // Planned memory is committed lazily (K1), so a request that does not fit
++  // would fail in the middle of generation. K1A estimates what the request
++  // will touch before prefill and compares it with the memory available to
++  // this process (MemAvailable and the cgroup limit). Physical memory is
++  // still committed only as it is touched.
++  //   need(L, P) = W * min(L, Lmax) / Lmax + kv_bytes_per_token * P
++  //   W = workspace part of the planned buffers (default: planned total minus
++  //       kv_bytes_per_token * max_context_len), L = prompt tokens,
++  //   P = L + resolved new tokens (capped at max_context_len)
++  // Disabled when kv_bytes_per_token <= 0. Single request only.
++  struct K1AConfig {
++    int64_t kv_bytes_per_token = 0;
++    int64_t workspace_bytes = -1; // < 0: derive from the planned buffers
++    int64_t margin_bytes = static_cast<int64_t>(64) << 20;
++    bool cap = false; // false: reject, true: shrink the generation limit
++    int cg_reclaim = 1; // 0: none, 1: inactive_file, 2: all file pages
++  };
++  void set_k1a_config(const K1AConfig& config) {
++    k1a_ = config;
++  }
++  bool k1a_rejected() const {
++    return k1a_rejected_;
++  }
++
+  private:
++  ::executorch::runtime::Error k1a_admit(
++      int num_prompt_tokens,
++      const GenerationConfig& config,
++      int64_t max_seq_len,
++      int64_t max_context_len);
++  K1AConfig k1a_;
++  bool k1a_rejected_ = false;
++  int32_t k1a_cap_new_tokens_ = -1;
++  int64_t k1a_planned_total_ = -1;
++
+   // Components
+   std::unique_ptr<::tokenizers::Tokenizer> tokenizer_;
+   std::unordered_map<std::string, int64_t> metadata_;

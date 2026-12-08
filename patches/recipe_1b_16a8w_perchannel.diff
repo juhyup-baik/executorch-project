@@ -1,0 +1,25 @@
+--- executorch/examples/qualcomm/oss_scripts/llama/static_llm_quant_recipe.py.orig_before_1b	2026-11-11 14:53:24.379946703 +0900
++++ executorch/examples/qualcomm/oss_scripts/llama/static_llm_quant_recipe.py	2026-11-11 14:53:44.865944775 +0900
+@@ -128,7 +128,7 @@
+ 
+ 
+ class Llama3_1BQuantRecipe(StaticLLMQuantRecipe):
+-    default_quant_dtype = QuantDtype.use_16a4w_block
++    default_quant_dtype = QuantDtype.use_16a8w
+ 
+     def __init__(self, verbose: bool = False):
+         super().__init__()
+@@ -146,11 +146,10 @@
+                 {
+                     torch.ops.aten.conv2d.default,
+                 },
+-                QuantDtype.use_16a4w_block,
++                QuantDtype.use_16a8w,
+                 False,
+                 act_observer=MinMaxObserver,
+-                granularity=QuantGranularity.PER_BLOCK,
+-                extra_kwargs={"block_size": (1, 32, 1, 1)},
++                granularity=QuantGranularity.PER_CHANNEL,
+                 note="Annotate with 16a4w block quantization since these layers are not sensitive.",
+             )
+             .add_regex(

@@ -1,0 +1,227 @@
+diff -ruN a/extension/module/module.cpp b/extension/module/module.cpp
+--- a/extension/module/module.cpp
++++ b/extension/module/module.cpp
+@@ -19,6 +19,17 @@
+ #include <executorch/runtime/core/device_memory_buffer.h>
+ #include <executorch/runtime/platform/runtime.h>
+ 
++#include <cstdio>
++#include <cstdlib>
++
++#include <executorch/runtime/platform/assert.h>
++
++#if defined(__linux__) || defined(__APPLE__)
++#include <sys/mman.h>
++#include <unistd.h>
++#define ET_K1_HAVE_MMAP 1
++#endif
++
+ namespace executorch {
+ namespace extension {
+ namespace ET_MODULE_NAMESPACE {
+@@ -408,6 +419,120 @@
+   return result;
+ }
+ 
++// ---- K1 (thesis, 2026-11-24): lazily committed planned buffers ----
++namespace {
++// Buffers at least this large come from anonymous mmap (zero pages on first
++// touch). Smaller ones use calloc (still zero-filled, as before).
++constexpr size_t kK1MmapThreshold = static_cast<size_t>(1) << 20; // 1 MiB
++
++#if defined(__linux__)
++// Debug aid: with ET_K1_DEBUG set, report how much of each large planned
++// buffer is resident right after load_method(). If a buffer is fully resident
++// here, something (e.g. copying serialized initial state of a mutable buffer)
++// touched it during load, and lazy allocation cannot help for that buffer.
++void k1_report_resident(
++    const char* method_name,
++    const std::vector<runtime::Span<uint8_t>>& spans) {
++  if (std::getenv("ET_K1_DEBUG") == nullptr) {
++    return;
++  }
++  const long page = ::sysconf(_SC_PAGESIZE);
++  for (size_t i = 0; i < spans.size(); ++i) {
++    uint8_t* base = spans[i].data();
++    const size_t size = spans[i].size();
++    if (base == nullptr || size < kK1MmapThreshold || page <= 0 ||
++        (reinterpret_cast<uintptr_t>(base) % static_cast<uintptr_t>(page)) !=
++            0) {
++      continue;
++    }
++    const size_t npages = (size + page - 1) / page;
++    std::vector<unsigned char> vec(npages);
++    size_t resident = 0;
++    if (::mincore(base, size, vec.data()) == 0) {
++      for (unsigned char v : vec) {
++        resident += (v & 1) ? 1 : 0;
++      }
++    }
++    std::fprintf(
++        stderr,
++        "[K1] method=%s buffer=%zu size=%zu resident=%zu\n",
++        method_name,
++        i,
++        size,
++        resident * static_cast<size_t>(page));
++  }
++}
++#endif
++} // namespace
++
++Module::PlannedBuffer::PlannedBuffer(size_t size) : size_(size) {
++  if (size == 0) {
++    return;
++  }
++#ifdef ET_K1_HAVE_MMAP
++  if (size >= kK1MmapThreshold) {
++    void* p = ::mmap(
++        nullptr,
++        size,
++        PROT_READ | PROT_WRITE,
++        MAP_PRIVATE | MAP_ANONYMOUS,
++        -1,
++        0);
++    if (p != MAP_FAILED) {
++      data_ = static_cast<uint8_t*>(p);
++      mmapped_ = true;
++      return;
++    }
++  }
++#endif
++  data_ = static_cast<uint8_t*>(std::calloc(size, 1));
++  ET_CHECK_MSG(
++      data_ != nullptr, "PlannedBuffer: failed to allocate %zu bytes", size);
++}
++
++Module::PlannedBuffer::~PlannedBuffer() {
++  release();
++}
++
++Module::PlannedBuffer::PlannedBuffer(PlannedBuffer&& other) noexcept
++    : data_(other.data_), size_(other.size_), mmapped_(other.mmapped_) {
++  other.data_ = nullptr;
++  other.size_ = 0;
++  other.mmapped_ = false;
++}
++
++Module::PlannedBuffer& Module::PlannedBuffer::operator=(
++    PlannedBuffer&& other) noexcept {
++  if (this != &other) {
++    release();
++    data_ = other.data_;
++    size_ = other.size_;
++    mmapped_ = other.mmapped_;
++    other.data_ = nullptr;
++    other.size_ = 0;
++    other.mmapped_ = false;
++  }
++  return *this;
++}
++
++void Module::PlannedBuffer::release() {
++  if (data_ != nullptr) {
++#ifdef ET_K1_HAVE_MMAP
++    if (mmapped_) {
++      ::munmap(data_, size_);
++    } else {
++      std::free(data_);
++    }
++#else
++    std::free(data_);
++#endif
++  }
++  data_ = nullptr;
++  size_ = 0;
++  mmapped_ = false;
++}
++// ---- end K1 ----
++
+ std::unique_ptr<Module::PlannedMemory> Module::make_planned_memory(
+     const std::vector<size_t>& buffer_sizes) {
+   auto planned = std::make_unique<PlannedMemory>();
+@@ -427,7 +552,7 @@
+ std::unique_ptr<Module::PlannedMemory>
+ Module::make_planned_memory_with_shared_arenas(
+     const std::vector<size_t>& buffer_sizes,
+-    std::vector<std::vector<uint8_t>>& shared_arenas) {
++    std::vector<PlannedBuffer>& shared_arenas) {
+   auto planned = std::make_unique<PlannedMemory>();
+   planned->planned_buffers.reserve(buffer_sizes.size());
+   planned->planned_spans.reserve(buffer_sizes.size());
+@@ -645,6 +770,12 @@
+     method_holder.method =
+         std::make_unique<std::remove_reference_t<decltype(*res_method)>>(
+             std::move(*res_method));
++#if defined(__linux__)
++    if (method_holder.planned_memory) {
++      k1_report_resident(
++          method_name.c_str(), method_holder.planned_memory->planned_spans);
++    }
++#endif
+     methods_.emplace(method_name, std::move(method_holder));
+   }
+   return runtime::Error::Ok;
+diff -ruN a/extension/module/module.h b/extension/module/module.h
+--- a/extension/module/module.h
++++ b/extension/module/module.h
+@@ -727,8 +727,40 @@
+   }
+ 
+  private:
++  // K1 (thesis, 2026-11-24): memory-planned buffer that is NOT eagerly
++  // zero-filled. std::vector<uint8_t>(size) value-initializes every byte,
++  // which touches every page and makes the whole arena resident at load time.
++  // Large buffers (>= 1 MiB) come from anonymous mmap instead: the kernel
++  // hands out zero pages on first touch, so semantics (all zeros) are kept
++  // but only pages that are actually written become resident.
++  class PlannedBuffer {
++   public:
++    PlannedBuffer() = default;
++    explicit PlannedBuffer(size_t size);
++    ~PlannedBuffer();
++    PlannedBuffer(PlannedBuffer&& other) noexcept;
++    PlannedBuffer& operator=(PlannedBuffer&& other) noexcept;
++    PlannedBuffer(const PlannedBuffer&) = delete;
++    PlannedBuffer& operator=(const PlannedBuffer&) = delete;
++    uint8_t* data() const {
++      return data_;
++    }
++    size_t size() const {
++      return size_;
++    }
++    bool is_mmapped() const {
++      return mmapped_;
++    }
++
++   private:
++    void release();
++    uint8_t* data_ = nullptr;
++    size_t size_ = 0;
++    bool mmapped_ = false;
++  };
++
+   struct PlannedMemory {
+-    std::vector<std::vector<uint8_t>> planned_buffers;
++    std::vector<PlannedBuffer> planned_buffers;
+     std::vector<runtime::Span<uint8_t>> planned_spans;
+     std::vector<runtime::DeviceMemoryBuffer> device_buffers;
+     /// Per-buffer Device (type + index) metadata used by
+@@ -741,7 +773,7 @@
+       const std::vector<size_t>& buffer_sizes);
+   std::unique_ptr<PlannedMemory> make_planned_memory_with_shared_arenas(
+       const std::vector<size_t>& buffer_sizes,
+-      std::vector<std::vector<uint8_t>>& shared_arenas);
++      std::vector<PlannedBuffer>& shared_arenas);
+   runtime::Result<std::unique_ptr<PlannedMemory>>
+   make_planned_memory_with_devices(
+       const ET_RUNTIME_NAMESPACE::MethodMeta& method_meta);
+@@ -768,7 +800,7 @@
+   std::vector<std::unique_ptr<runtime::DataLoader>> data_map_loaders_;
+   std::vector<std::unique_ptr<NamedDataMap>> named_data_maps_;
+   std::unique_ptr<NamedDataMap> merged_data_map_;
+-  std::vector<std::vector<uint8_t>> shared_arenas_;
++  std::vector<PlannedBuffer> shared_arenas_;
+   ET_DEPRECATED std::vector<uint8_t> debug_buffer_;
+   // Module-owned deep-copy of the backend options most recently installed
+   // via load(LoadBackendOptionsMap, ...). `backend_options_storage_` owns

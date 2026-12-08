@@ -1,0 +1,85 @@
+diff -ruN -x __pycache__ a/backends/qualcomm/_passes/seq_mse.py b/backends/qualcomm/_passes/seq_mse.py
+--- a/backends/qualcomm/_passes/seq_mse.py
++++ b/backends/qualcomm/_passes/seq_mse.py
+@@ -159,6 +159,16 @@
+             if node.target in self.seq_mse_ops:
+                 # extract observer
+                 weight_node_obs = node.args[1]
++                # thesis S2 (2026-11-24/27): a conv left unquantized on purpose
++                # (lm_head kept on CPU in fp) has no weight observer. Skip it
++                # instead of failing; other convs are handled exactly as before.
++                if not (
++                    isinstance(weight_node_obs, torch.fx.Node)
++                    and weight_node_obs.op == "call_module"
++                    and hasattr(graph_module, weight_node_obs.name)
++                ):
++                    print(f"[thesis SeqMSE] skip {node.name}: weight has no observer")
++                    continue
+                 observer = getattr(graph_module, weight_node_obs.name)
+                 # For fake quant case
+                 if hasattr(observer, "activation_post_process"):
+diff -ruN -x __pycache__ a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+--- a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
++++ b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+@@ -291,6 +291,53 @@
+             and "getitem" not in str(n.target)
+         ]
+         logging.info(f"[thesis] {graph_name} CPU nodes ({len(cpu_nodes)}): {cpu_nodes}")
++def _thesis_log_boundary_qparams(edge_prog_mgr, graph_names) -> None:
++    """THESIS_LOG_QPARAMS=1 (thesis H, 2026-11-27): print the quantization
++    attributes around the token embedding inside each QNN delegate.
++    E0: the delegated embedding node. C1'/S2: the fp32 delegate input that
++    carries the CPU embedding output, and its users (first quantize)."""
++    import os
++
++    if os.environ.get("THESIS_LOG_QPARAMS") != "1":
++        return
++
++    def _fmt(a):
++        return a.name if isinstance(a, torch.fx.Node) else a
++
++    for graph_name in graph_names:
++        gm = edge_prog_mgr.exported_program(graph_name).graph_module
++        for node in gm.graph.nodes:
++            if node.op != "call_function" or "executorch_call_delegate" not in str(node.target):
++                continue
++            try:
++                lowered = getattr(gm, node.args[0].target)
++                og = lowered.original_module.graph_module
++            except Exception as e:  # noqa: BLE001
++                logging.info(f"[thesis qparams] {graph_name}: cannot open delegate ({e})")
++                continue
++            for n in og.graph.nodes:
++                val = n.meta.get("val")
++                shape = tuple(getattr(val, "shape", ()))
++                dtype = getattr(val, "dtype", None)
++                is_emb = n.op == "call_function" and "embedding" in str(n.target)
++                is_fp_in = (
++                    n.op == "placeholder"
++                    and dtype == torch.float32
++                    and len(shape) == 3
++                    and shape[-1] >= 512
++                )
++                if not (is_emb or is_fp_in):
++                    continue
++                logging.info(
++                    f"[thesis qparams] {graph_name} {n.op} {n.name} target={n.target} "
++                    f"shape={shape} dtype={dtype} quant_attrs={n.meta.get('quant_attrs')} "
++                    f"q_tensor_io={n.meta.get('q_tensor_io')}"
++                )
++                for u in n.users:
++                    logging.info(
++                        f"[thesis qparams]   user {u.name} target={u.target} "
++                        f"args={[_fmt(a) for a in u.args]} quant_attrs={u.meta.get('quant_attrs')}"
++                    )
+ # ---- end thesis ----
+ 
+ class TextDecoder(Component):
+@@ -1355,6 +1402,7 @@
+             skip_node_op_set=_thesis_skip_node_op_set(self.control_args),
+         )
+         _thesis_log_cpu_nodes(edge_prog_mgr, graph_names, self.control_args)
++        _thesis_log_boundary_qparams(edge_prog_mgr, graph_names)
+ 
+         if self.config.num_sharding > 1:
+             for graph_name in graph_names:

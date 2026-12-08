@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+*.pte
+*.pth
+*.bin
+*.safetensors
+*.model
+*.zip
+results/runs/

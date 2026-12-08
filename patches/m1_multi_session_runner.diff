@@ -1,0 +1,245 @@
+diff -ruN a/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp b/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp
+--- a/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp
++++ b/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp
+@@ -75,6 +75,10 @@
+     "Specifies to use shared buffers for zero-copy use case between the application and device/co-processor associated with the backend.");
+ DEFINE_int32(num_iters, 1, "total num of iterations to run.");
+ DEFINE_int32(
++    num_sessions,
++    1,
++    "[M1' thesis] Number of independent conversations in one process sharing the loaded model. Prompts are assigned round-robin: the i-th --prompt goes to session i % num_sessions. With >1, each session's text is also written to <output_path>.s<k>.");
++DEFINE_int32(
+     ngram,
+     0,
+     "[Lookahead Decoding] Represents the size of the n-grams used in the lookahead process.");
+@@ -245,13 +249,17 @@
+       FLAGS_gcap,
+       nullptr,
+       std::move(attention_sink_rope_module));
++  runner.set_num_sessions(FLAGS_num_sessions);
+   auto decoder_model_version = runner.get_decoder_model_version();
+   std::vector<char> buf;
+   buf.reserve(5 * FLAGS_seq_len); // assume each token is around 5 char
+   std::ofstream fout(FLAGS_output_path.c_str());
++  std::vector<std::vector<char>> session_bufs(FLAGS_num_sessions);
++  int cur_session = 0;
+   auto callback = [&](const std::string& piece) {
+     for (const char c : piece) {
+       buf.push_back(c);
++      session_bufs[cur_session].push_back(c);
+     }
+   };
+   executorch::extension::llm::GenerationConfig config{
+@@ -266,12 +274,25 @@
+       0,
+       0};
+   if (use_tokenized_prompt) {
++    ET_CHECK_MSG(
++        FLAGS_num_sessions == 1,
++        "num_sessions > 1 is not supported with tokenized_prompt");
+     runner.generate_from_prompt_or_file(
+         FLAGS_tokenized_prompt.c_str(), use_tokenized_prompt, config, callback);
+   } else {
+     // generate tokens & store inference output
+     for (int i = 0; i < FLAGS_num_iters; i++) {
+-      for (const auto& prompt : prompts) {
++      for (size_t turn = 0; turn < prompts.size(); ++turn) {
++        const auto& prompt = prompts[turn];
++        cur_session = static_cast<int>(turn % FLAGS_num_sessions);
++        ET_CHECK_MSG(
++            runner.select_session(cur_session) ==
++                executorch::runtime::Error::Ok,
++            "failed to select session %d",
++            cur_session);
++        if (FLAGS_num_sessions > 1) {
++          ET_LOG(Info, "[M1] turn %zu -> session %d", turn, cur_session);
++        }
+         std::string formatted_prompt;
+         formatted_prompt = get_formatted_prompt(
+             prompt, FLAGS_system_prompt, decoder_model_version.get());
+@@ -283,6 +304,13 @@
+ 
+   fout.write(buf.data(), buf.size());
+   fout.close();
++  if (FLAGS_num_sessions > 1) {
++    for (int k = 0; k < FLAGS_num_sessions; ++k) {
++      std::ofstream sout(FLAGS_output_path + ".s" + std::to_string(k));
++      sout.write(session_bufs[k].data(), session_bufs[k].size());
++      sout.close();
++    }
++  }
+ }
+ 
+ int main(int argc, char** argv) {
+diff -ruN a/examples/qualcomm/oss_scripts/llama/runner/runner.cpp b/examples/qualcomm/oss_scripts/llama/runner/runner.cpp
+--- a/examples/qualcomm/oss_scripts/llama/runner/runner.cpp
++++ b/examples/qualcomm/oss_scripts/llama/runner/runner.cpp
+@@ -285,12 +285,6 @@
+     ET_ASSIGN_OR_RETURN(num_layers_evalue__, module_->get("get_n_self_layers"));
+     num_kv_layers = num_layers_evalue__.toScalar().to<int64_t>();
+   }
+-  kv_manager_ = std::make_unique<KVManager>(
+-      KVManager::Metadata{
+-          context_len_, max_ar_len, max_cache_len, num_heads, num_kv_layers},
+-      std::make_unique<MethodMeta>(
+-          std::move(module_->method_meta(token_generator_method_name).get())));
+-
+   if (attention_sink_rope_module_ != nullptr) {
+     attention_sink_rope_runner_ = std::make_unique<AttentionSinkRopeRunner>(
+         attention_sink_rope_module_.get());
+@@ -298,6 +292,25 @@
+         attention_sink_rope_runner_->load(method_names));
+   }
+ 
++  // M1': build one set of per-conversation state per session. All sessions
++  // share module_, decoder_runner_ (sampler), tokenizer_ and stats_.
++  ET_CHECK_MSG(
++      num_sessions_ == 1 || attention_sink_rope_runner_ == nullptr,
++      "num_sessions > 1 is not supported together with attention sink");
++  ET_CHECK_MSG(
++      num_sessions_ == 1 || eval_mode_ != EvalMode::kLookaheadDecoding,
++      "num_sessions > 1 is not supported with lookahead decoding");
++  parked_sessions_.clear();
++  parked_sessions_.resize(num_sessions_);
++  for (int session = 0; session < num_sessions_; ++session) {
++  auto session_eos_ids =
++      std::make_unique<std::unordered_set<uint64_t>>(*eos_ids);
++  kv_manager_ = std::make_unique<KVManager>(
++      KVManager::Metadata{
++          context_len_, max_ar_len, max_cache_len, num_heads, num_kv_layers},
++      std::make_unique<MethodMeta>(
++          std::move(module_->method_meta(token_generator_method_name).get())));
++
+   prompt_processor_ = std::make_unique<PromptProcessor>(
+       decoder_runner_.get(),
+       kv_manager_.get(),
+@@ -319,7 +332,7 @@
+         decoder_runner_.get(),
+         kv_manager_.get(),
+         token_generator_method_name,
+-        std::move(eos_ids),
++        std::move(session_eos_ids),
+         LhdTokenGenerator::Metadata{
+             context_len_,
+             num_heads,
+@@ -341,7 +354,7 @@
+         decoder_runner_.get(),
+         kv_manager_.get(),
+         token_generator_method_name,
+-        std::move(eos_ids),
++        std::move(session_eos_ids),
+         TokenGenerator::Metadata{
+             context_len_,
+             num_heads,
+@@ -371,6 +384,55 @@
+       module_->method_meta(prompt_processor_method_name));
+   token_generator_->init_io(
+       buffer_manager_.get(), module_->method_meta(token_generator_method_name));
++  cur_pos_ = 0;
++  if (session + 1 < num_sessions_) {
++    // Park this session; the members become empty for the next one.
++    swap_active_with(parked_sessions_[session]);
++  }
++  } // for session
++  // The last session built is the active one; start from session 0.
++  active_session_ = num_sessions_ - 1;
++  ET_CHECK_OK_OR_RETURN_ERROR(select_session(0));
++  if (num_sessions_ > 1) {
++    ET_LOG(Info, "[M1] %d sessions created", num_sessions_);
++  }
++  return Error::Ok;
++}
++
++void Runner::set_num_sessions(int num_sessions) {
++  ET_CHECK_MSG(num_sessions >= 1, "num_sessions must be >= 1");
++  ET_CHECK_MSG(
++      !is_loaded() && parked_sessions_.empty(),
++      "set_num_sessions() must be called before load()");
++  num_sessions_ = num_sessions;
++}
++
++void Runner::swap_active_with(SessionState& slot) {
++  std::swap(buffer_manager_, slot.buffer_manager);
++  std::swap(kv_manager_, slot.kv_manager);
++  std::swap(prompt_processor_, slot.prompt_processor);
++  std::swap(token_generator_, slot.token_generator);
++  std::swap(cur_pos_, slot.cur_pos);
++}
++
++Error Runner::select_session(int session) {
++  ET_CHECK_OR_RETURN_ERROR(
++      static_cast<int>(parked_sessions_.size()) == num_sessions_,
++      InvalidState,
++      "select_session() called before load()");
++  ET_CHECK_OR_RETURN_ERROR(
++      session >= 0 && session < num_sessions_,
++      InvalidArgument,
++      "session %d out of range [0, %d)",
++      session,
++      num_sessions_);
++  if (session == active_session_) {
++    return Error::Ok;
++  }
++  // Park the active session in its own (empty) slot, then bring in the target.
++  swap_active_with(parked_sessions_[active_session_]);
++  swap_active_with(parked_sessions_[session]);
++  active_session_ = session;
+   return Error::Ok;
+ }
+ 
+diff -ruN a/examples/qualcomm/oss_scripts/llama/runner/runner.h b/examples/qualcomm/oss_scripts/llama/runner/runner.h
+--- a/examples/qualcomm/oss_scripts/llama/runner/runner.h
++++ b/examples/qualcomm/oss_scripts/llama/runner/runner.h
+@@ -15,6 +15,7 @@
+ #include <functional>
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
+ #include <executorch/examples/qualcomm/oss_scripts/llama/runner/attention_sink_rope_runner.h>
+ #include <executorch/examples/qualcomm/oss_scripts/llama/runner/cache_utils.h>
+@@ -93,6 +94,22 @@
+   void reset() override {};
+   executorch::runtime::Result<DecoderModelVersion> get_decoder_model_version();
+ 
++  // M1' (thesis, 2026-11-24): several independent conversations ("sessions")
++  // in one process, sharing the loaded model (weights / QNN context),
++  // tokenizer and sampler. Each session owns its own KV cache, IO buffers
++  // (ClientMem or RpcMem), PromptProcessor, TokenGenerator and position.
++  // Sessions run alternately (one turn at a time), never concurrently.
++  // set_num_sessions() must be called before load().
++  void set_num_sessions(int num_sessions);
++  int num_sessions() const {
++    return num_sessions_;
++  }
++  // Make `session` the target of the next generate() call.
++  executorch::runtime::Error select_session(int session);
++  int active_session() const {
++    return active_session_;
++  }
++
+  private:
+   std::unique_ptr<executorch::extension::Module> module_;
+   std::unique_ptr<executorch::extension::Module> attention_sink_rope_module_;
+@@ -125,6 +142,21 @@
+ 
+   // stats
+   executorch::llm::Stats stats_;
++
++  // M1': per-conversation state of the sessions that are not active. The
++  // active session lives in the members above (buffer_manager_, kv_manager_,
++  // prompt_processor_, token_generator_, cur_pos_); its slot here is empty.
++  struct SessionState {
++    std::unique_ptr<IMemAlloc> buffer_manager;
++    std::unique_ptr<KVManager> kv_manager;
++    std::unique_ptr<PromptProcessor> prompt_processor;
++    std::unique_ptr<TokenGenerator> token_generator;
++    int64_t cur_pos{0};
++  };
++  void swap_active_with(SessionState& slot);
++  int num_sessions_{1};
++  int active_session_{0};
++  std::vector<SessionState> parked_sessions_;
+ };
+ 
+ } // namespace example

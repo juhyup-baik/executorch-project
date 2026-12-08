@@ -1,0 +1,38 @@
+# 보드 경로·러너·환경변수 설정 (run_experiment.py가 읽음)
+# "{이름}"은 위에서 정의한 값으로 치환, "~"는 홈으로 확장된다.
+
+[paths]
+my_project   = "~/my_project"
+npu_run      = "{my_project}/npu_run"
+models       = "{my_project}/models"
+qnn_sdk      = "{my_project}/QNN_2.37/qairt/2.37.0.250724"
+et_qnn_build = "{my_project}/executorch/build-qnn"
+
+[runners]
+qnn_llama = "{et_qnn_build}/examples_qualcomm/oss_scripts/llama/qnn_llama_runner"
+qnn_exec  = "{et_qnn_build}/examples_qualcomm/executor_runner/qnn_executor_runner"
+qnn_llama_mmap = "{my_project}/executorch/build-qnn-mmap/examples_qualcomm/oss_scripts/llama/qnn_llama_runner"  # E2: mlock 없음(Mmap) 빌드
+qnn_llama_m1 = "{my_project}/executorch/build-qnn-m1/examples_qualcomm/oss_scripts/llama/qnn_llama_runner"  # M1′: --num_sessions 빌드·정확성 검사 통과
+et_cpu_k1    = "{my_project}/executorch/cmake-out-k1/examples/models/llama/llama_main"                       # K1: 플래너 영역 지연 할당, 11/24 (빌드 전. B절 통과 후 사용)
+et_cpu    = "{my_project}/executorch/cmake-out/examples/models/llama/llama_main"
+sleep     = "/usr/bin/sleep"                                # 대조(control) 실행용
+
+# NPU 러너에만 붙는 환경변수 (실험 파일에서 env = "qnn")
+[env.qnn]
+QNN_SDK_ROOT      = "{qnn_sdk}"
+LD_LIBRARY_PATH   = "{my_project}/qnn_shim:{qnn_sdk}/lib/aarch64-ubuntu-gcc9.4:{et_qnn_build}/lib"
+ADSP_LIBRARY_PATH = "{qnn_sdk}/lib/hexagon-v68/unsigned"
+
+[monitor]
+interval_s     = 0.1
+dmabuf_every_s = 1.0
+
+[thermal]
+zones      = []     # TODO 사전 점검 후 CPU zone의 type 이름으로 채우기. 비우면 전체 zone 최댓값
+min_rest_s = 30     # 실행 사이 최소 휴식
+cool_to_c  = 50.0   # 이 온도 이하가 될 때까지 대기
+max_wait_s = 300    # 그래도 안 내려가면 이만큼만 기다리고 진행(기록은 남음)
+
+# env.txt에 커밋을 기록할 저장소 (llama.cpp는 11/17 결정으로 제외)
+[repos]
+executorch = "{my_project}/executorch"

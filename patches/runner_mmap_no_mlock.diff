@@ -1,0 +1,13 @@
+diff --git a/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp b/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp
+index 3556bf40da..73c38225d1 100644
+--- a/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp
++++ b/examples/qualcomm/oss_scripts/llama/qnn_llama_runner.cpp
+@@ -301,7 +301,7 @@ int main(int argc, char** argv) {
+   std::unique_ptr<executorch::extension::Module> module =
+       std::make_unique<executorch::extension::Module>(
+           FLAGS_model_path.c_str(),
+-          executorch::extension::Module::LoadMode::MmapUseMlockIgnoreErrors);
++          executorch::extension::Module::LoadMode::Mmap);
+   std::unique_ptr<executorch::extension::Module> attention_sink_rope_module;
+   if (!FLAGS_attention_sink_rope_path.empty()) {
+     attention_sink_rope_module =

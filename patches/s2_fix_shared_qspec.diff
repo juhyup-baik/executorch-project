@@ -1,0 +1,66 @@
+diff -ruN s2a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py s2b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+--- a/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
++++ b/examples/qualcomm/oss_scripts/llama/wrappers/llm_wrappers.py
+@@ -199,8 +199,61 @@
+     _thesis_unannotate(gm, _thesis_is_embedding, "C1'", expect_one=False)
+ 
+ 
++def _thesis_refers_to(spec, targets) -> bool:
++    # SharedQuantizationSpec points at a node (its output) or an edge (src, dst).
++    if type(spec).__name__ != "SharedQuantizationSpec":
++        return False
++    ref = spec.edge_or_node
++    if isinstance(ref, tuple):
++        return ref[0] in targets or ref[1] in targets
++    return ref in targets
++
++
+ def _thesis_unannotate_lm_head(gm: torch.fx.GraphModule) -> None:
+-    _thesis_unannotate(gm, _thesis_is_lm_head, "S2", expect_one=True)
++    # S2 fix (2026-11-24): nodes after the lm_head (view/permute/... up to the
++    # logits output) share the lm_head output quantization through
++    # SharedQuantizationSpec. Removing only the lm_head annotation leaves those
++    # references dangling (KeyError in prepare_pt2e). Give each referring spec
++    # its own copy of the spec the lm_head had, so the downstream nodes keep
++    # the same 16-bit quantization and stay on NPU; only the conv goes to CPU.
++    lm_heads = [n for n in gm.graph.nodes if _thesis_is_lm_head(n)]
++    if len(lm_heads) != 1:
++        raise RuntimeError(f"[thesis S2] expected exactly one lm_head node, got {[n.name for n in lm_heads]}")
++    lm_head = lm_heads[0]
++    ann = lm_head.meta.get("quantization_annotation")
++    if ann is None:
++        raise RuntimeError(f"[thesis S2] {lm_head.name} has no quantization annotation to remove")
++    out_spec = ann.output_qspec
++    in_specs = dict(ann.input_qspec_map)
++    if out_spec is None or type(out_spec).__name__ == "SharedQuantizationSpec":
++        raise RuntimeError(f"[thesis S2] unexpected lm_head output spec: {out_spec}")
++
++    def replacement(spec):
++        ref = spec.edge_or_node
++        if isinstance(ref, tuple) and ref[1] is lm_head:
++            # an input edge of the lm_head: reuse the spec the lm_head had there
++            rep = in_specs.get(ref[0])
++            if rep is None or type(rep).__name__ == "SharedQuantizationSpec":
++                raise RuntimeError(f"[thesis S2] cannot replace spec on lm_head input edge {ref}")
++            return rep
++        return out_spec
++
++    fixed = []
++    for node in gm.graph.nodes:
++        if node is lm_head:
++            continue
++        a = node.meta.get("quantization_annotation")
++        if a is None:
++            continue
++        for inp, spec in list(a.input_qspec_map.items()):
++            if _thesis_refers_to(spec, {lm_head}):
++                a.input_qspec_map[inp] = replacement(spec)
++                fixed.append(f"{node.name}.in[{inp.name}]")
++        if _thesis_refers_to(a.output_qspec, {lm_head}):
++            a.output_qspec = replacement(a.output_qspec)
++            fixed.append(f"{node.name}.out")
++    logging.info(f"[thesis S2] replaced shared specs pointing at {lm_head.name}: {fixed}")
++    _thesis_unannotate(gm, lambda n: n is lm_head, "S2", expect_one=True)
+ 
+ 
+ def _thesis_register_cpu_fp_hooks(recipe, control_args) -> None:
