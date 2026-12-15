@@ -48,7 +48,3 @@ Not included: model weights, `.pte` files, tokenizers, the QNN SDK, raw run logs
 ## Use of AI tools
 
 Experiment design, scripts, patches and documents in this repository were written with the help of an AI assistant (Claude, Anthropic). All measurements were run on the board, and the reported numbers come from those runs.
-
-## License
-
-[TODO]
